@@ -1,37 +1,123 @@
-from google.adk.agents import Agent
+import os
+from pathlib import Path
 
-# Lažni podaci o 5G slice-ovima (kasnije ih selimo u PostgreSQL)
-SLICES = {
-    "embb": {"name": "eMBB (mobilni internet)", "latency_ms": 18, "throughput_mbps": 850, "packet_loss_pct": 0.2, "sla_latency_ms": 30},
-    "urllc": {"name": "URLLC (kritične aplikacije)", "latency_ms": 7, "throughput_mbps": 40, "packet_loss_pct": 0.01, "sla_latency_ms": 5},
-    "mmtc": {"name": "mMTC (IoT uređaji)", "latency_ms": 95, "throughput_mbps": 2, "packet_loss_pct": 1.1, "sla_latency_ms": 100},
-}
+import psycopg
+from dotenv import load_dotenv
+from google.adk.agents import Agent
+from psycopg.rows import dict_row
+
+# Lozinka za bazu je u .env u korijenu projekta (ne u kodu)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+DB_CONN = (
+    "host=localhost port=5433 dbname=network user=agent "
+    f"password={os.environ['POSTGRES_PASSWORD']}"
+)
+
+
+def _query(sql: str, params: tuple) -> list[dict]:
+    """Izvrši SQL upit s parametrima i vrati redove kao listu rječnika."""
+    with psycopg.connect(DB_CONN, row_factory=dict_row) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _slice_exists(slice_id: str) -> bool:
+    return bool(_query("SELECT 1 FROM slices WHERE slice_id = %s", (slice_id,)))
 
 
 def get_slice_kpis(slice_id: str) -> dict:
-    """Vraća trenutne KPI-jeve za jedan 5G network slice.
+    """Vraća ZADNJE mjerenje KPI-jeva za jedan 5G network slice i je li SLA za latenciju ispunjen.
 
     Args:
         slice_id: ID slice-a: "embb", "urllc" ili "mmtc".
 
     Returns:
-        dict sa statusom, KPI-jevima i podatkom je li SLA za latenciju ispunjen.
+        dict sa statusom, zadnjim mjerenjem i poljem sla_ok.
     """
-    data = SLICES.get(slice_id.lower())
-    if data is None:
-        return {"status": "error", "message": f"Nepoznat slice '{slice_id}'. Dostupni: {', '.join(SLICES)}"}
-    sla_ok = data["latency_ms"] <= data["sla_latency_ms"]
-    return {"status": "success", "slice_id": slice_id.lower(), **data, "sla_ok": sla_ok}
+    slice_id = slice_id.lower()
+    try:
+        if not _slice_exists(slice_id):
+            return {"status": "error", "message": f"Nepoznat slice '{slice_id}'. Dostupni: embb, urllc, mmtc"}
+        row = _query(
+            """
+            SELECT s.name, s.sla_latency_ms, m.measured_at, m.latency_ms, m.throughput_mbps, m.packet_loss_pct
+            FROM slices s JOIN kpi_measurements m USING (slice_id)
+            WHERE s.slice_id = %s
+            ORDER BY m.measured_at DESC
+            LIMIT 1
+            """,
+            (slice_id,),
+        )[0]
+    except psycopg.OperationalError:
+        return {"status": "error", "message": "Baza nije dostupna. Je li pokrenut Docker kontejner?"}
+
+    return {
+        "status": "success",
+        "slice_id": slice_id,
+        "name": row["name"],
+        "measured_at": row["measured_at"].isoformat(),
+        "latency_ms": float(row["latency_ms"]),
+        "throughput_mbps": float(row["throughput_mbps"]),
+        "packet_loss_pct": float(row["packet_loss_pct"]),
+        "sla_latency_ms": row["sla_latency_ms"],
+        "sla_ok": row["latency_ms"] <= row["sla_latency_ms"],
+    }
+
+
+def get_sla_violations(slice_id: str, hours: int) -> dict:
+    """Vraća sva mjerenja u zadnjih N sati u kojima je latencija prekršila SLA za zadani slice.
+
+    Args:
+        slice_id: ID slice-a: "embb", "urllc" ili "mmtc".
+        hours: koliko sati unatrag gledati, npr. 24.
+
+    Returns:
+        dict s brojem kršenja, ukupnim brojem mjerenja i popisom kršenja.
+    """
+    slice_id = slice_id.lower()
+    try:
+        if not _slice_exists(slice_id):
+            return {"status": "error", "message": f"Nepoznat slice '{slice_id}'. Dostupni: embb, urllc, mmtc"}
+        total = _query(
+            "SELECT count(*) AS n FROM kpi_measurements WHERE slice_id = %s AND measured_at >= now() - make_interval(hours => %s)",
+            (slice_id, hours),
+        )[0]["n"]
+        rows = _query(
+            """
+            SELECT m.measured_at, m.latency_ms, s.sla_latency_ms
+            FROM kpi_measurements m JOIN slices s USING (slice_id)
+            WHERE m.slice_id = %s
+              AND m.measured_at >= now() - make_interval(hours => %s)
+              AND m.latency_ms > s.sla_latency_ms
+            ORDER BY m.measured_at DESC
+            """,
+            (slice_id, hours),
+        )
+    except psycopg.OperationalError:
+        return {"status": "error", "message": "Baza nije dostupna. Je li pokrenut Docker kontejner?"}
+
+    return {
+        "status": "success",
+        "slice_id": slice_id,
+        "hours": hours,
+        "total_measurements": total,
+        "violations_count": len(rows),
+        "violations": [
+            {"measured_at": r["measured_at"].isoformat(), "latency_ms": float(r["latency_ms"])}
+            for r in rows
+        ],
+    }
 
 
 root_agent = Agent(
-    model="gemini-3.5-flash",
+    model="gemini-3.8-flash",
     name="network_agent",
-    description="Agent koji prati stanje 5G network slice-ova.",
+    description="Agent koji prati stanje 5G network slice-ova iz PostgreSQL baze.",
     instruction=(
-        "Ti si agent za nadzor 5G mreže. Kad korisnik pita o stanju slice-a, "
-        "uvijek pozovi alat get_slice_kpis i odgovori na temelju njegovih podataka, nikad ne izmišljaj brojke. "
-        "Ako SLA nije ispunjen, jasno to naglasi. Odgovaraj kratko, na hrvatskom."
+        "Ti si agent za nadzor 5G mreže. Za trenutno stanje slice-a koristi get_slice_kpis, "
+        "a za pitanja o kršenjima SLA-a kroz vrijeme koristi get_sla_violations (ako korisnik ne kaže period, uzmi 24 sata). "
+        "Odgovaraj isključivo na temelju podataka iz alata, nikad ne izmišljaj brojke. "
+        "Ako alat vrati grešku, objasni je korisniku. Odgovaraj kratko, na hrvatskom."
     ),
-    tools=[get_slice_kpis],
+    tools=[get_slice_kpis, get_sla_violations],
 )
