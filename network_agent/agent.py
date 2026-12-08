@@ -6,6 +6,8 @@ from dotenv import load_dotenv
 from google.adk.agents import Agent
 from psycopg.rows import dict_row
 
+from .topology import get_slice_topology
+
 # Lozinka za bazu je u .env u korijenu projekta (ne u kodu)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -117,7 +119,8 @@ root_agent = Agent(
         "Ti si agent za nadzor 5G mreže. Za trenutno stanje slice-a koristi get_slice_kpis, "
         "a za pitanja o kršenjima SLA-a kroz vrijeme koristi get_sla_violations (ako korisnik ne kaže period, uzmi 24 sata). "
         "Odgovaraj isključivo na temelju podataka iz alata, nikad ne izmišljaj brojke. "
+        "Kad slice krši SLA, pozovi get_slice_topology, provjeri status i opterećenje gNodeB-ova koji ga poslužuju i navedi vjerojatan uzrok. "
         "Ako alat vrati grešku, objasni je korisniku. Odgovaraj kratko, na hrvatskom."
     ),
-    tools=[get_slice_kpis, get_sla_violations],
+    tools=[get_slice_kpis, get_sla_violations, get_slice_topology],
 )

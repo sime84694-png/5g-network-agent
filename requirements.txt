@@ -2,3 +2,4 @@ google-adk
 psycopg[binary]
 python-dotenv
 pytest
+neo4j
