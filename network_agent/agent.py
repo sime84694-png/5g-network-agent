@@ -112,7 +112,7 @@ def get_sla_violations(slice_id: str, hours: int) -> dict:
 
 
 root_agent = Agent(
-    model="gemini-3.8-flash",
+    model="gemini-3.5-flash",
     name="network_agent",
     description="Agent koji prati stanje 5G network slice-ova iz PostgreSQL baze.",
     instruction=(
