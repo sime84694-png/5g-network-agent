@@ -3,3 +3,4 @@
 __pycache__/
 .adk/
 .DS_Store
+.pytest_cache/
